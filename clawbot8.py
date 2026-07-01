@@ -17,7 +17,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI
+try:
+    from openai import OpenAI
+except ImportError:
+    print("Missing dependency: openai")
+    print("Install dependencies with:")
+    print("  python3 -m pip install -r requirements.txt")
+    raise SystemExit(1)
 
 # ====================== CONFIGURATION ======================
 
