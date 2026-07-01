@@ -17,7 +17,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI
+try:
+    from openai import OpenAI
+except ImportError:
+    print("Missing dependency: openai")
+    print()
+    print("On Debian/Ubuntu, use a virtual environment:")
+    print("  ./setup.sh")
+    print("  ./run.sh")
+    print()
+    print("Or manually:")
+    print("  python3 -m venv .venv")
+    print("  .venv/bin/python -m pip install -r requirements.txt")
+    print("  .venv/bin/python clawbot8.py")
+    raise SystemExit(1)
 
 # ====================== CONFIGURATION ======================
 
