@@ -20,7 +20,27 @@ from typing import Any
 from openai import OpenAI
 
 # ====================== CONFIGURATION ======================
-OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+
+
+def load_api_key() -> str:
+    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if key:
+        return key
+
+    for env_path in (Path(__file__).resolve().parent / ".env", Path.cwd() / ".env"):
+        if not env_path.is_file():
+            continue
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            if name.strip() == "OPENROUTER_API_KEY":
+                return value.strip().strip("\"'")
+    return ""
+
+
+OPENROUTER_API_KEY = load_api_key()
 
 SITE_URL = "https://github.com/accessor-io/access0r"
 SITE_NAME = "Clawbot8"
