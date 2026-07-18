@@ -30,6 +30,19 @@ from clawbot.context import build_system_message, pin_goal_if_needed, sync_syste
 from clawbot.parser import detect_file_read_request
 from clawbot.session import load_session, save_session
 from clawbot.tools import expand_path, format_command_output, read_file_content, run_system_command
+from clawbot.ui import (
+    init_prompt_session,
+    print_banner,
+    print_error,
+    print_info,
+    print_plain,
+    print_success,
+    print_tool_result,
+    print_warning,
+    read_input,
+    rich_enabled,
+    set_rich_enabled,
+)
 
 
 def print_help() -> None:
@@ -59,6 +72,8 @@ Available Commands:
   /exec <cmd>        - Execute command (print output)
   /run <cmd>         - Execute command, AI analyzes output
   /autofix <cmd>     - Run command, AI suggests fix
+  /plain             - Disable rich UI
+  /rich              - Enable rich UI (markdown, panels)
 
 Natural language: "read the file ~/path/to/file"
 """
@@ -206,8 +221,15 @@ def handle_slash_command(ctx: ChatContext, user_input: str) -> tuple[bool, str]:
             f"writes={'auto' if state.auto_confirm_writes else 'ask'}"
         )
         return True, model
-
-    if name == "/temperature" and len(cmd) > 1:
+    elif name == "/plain":
+        set_rich_enabled(False)
+        print_info("Rich UI disabled. Use /rich to re-enable.")
+        return True, model
+    elif name == "/rich":
+        set_rich_enabled(True)
+        print_success(f"Rich UI {'enabled' if rich_enabled() else 'unavailable (pip install rich)'}")
+        return True, model
+    elif name == "/temperature" and len(cmd) > 1:
         state.temperature = float(cmd[1])
         print(f"Temperature set to {state.temperature}")
     elif name == "/maxtokens" and len(cmd) > 1:
@@ -329,13 +351,15 @@ def parse_cli() -> argparse.Namespace:
     parser.add_argument("--model-id", metavar="ID", help="Custom OpenRouter model id")
     parser.add_argument("--workspace", metavar="DIR", help="Sandbox tools to this directory")
     parser.add_argument("--no-autosave", action="store_true", help="Disable autosave on exit")
+    parser.add_argument("--plain", action="store_true", help="Disable rich terminal UI")
     return parser.parse_args()
 
 
 def chat_loop() -> None:
-    setup_readline()
     args = parse_cli()
     cfg = AppConfig.load()
+    set_rich_enabled(cfg.rich_ui and not args.plain)
+    init_prompt_session()
 
     workspace = Path(args.workspace).expanduser().resolve() if args.workspace else (
         Path(cfg.workspace).expanduser().resolve() if cfg.workspace else Path.cwd()
@@ -359,7 +383,7 @@ def chat_loop() -> None:
 
     api_key = load_api_key()
     if not api_key:
-        print("Error: set OPENROUTER_API_KEY in environment or .env file.")
+        print_error("Set OPENROUTER_API_KEY in environment or .env file.")
         return
 
     model_choice = args.model or cfg.model_choice
@@ -388,27 +412,21 @@ def chat_loop() -> None:
         default_headers={"HTTP-Referer": SITE_URL, "X-Title": SITE_NAME},
     )
 
-    print("\n" + "=" * 72)
-    print("Clawbot8 — agent harness")
-    print(f"Model: {model}")
-    print(f"CWD: {state.cwd} | Workspace: {state.workspace or state.cwd}")
-    print(f"Trust: reads={'auto' if state.auto_confirm_reads else 'ask'}, writes={'auto' if state.auto_confirm_writes else 'ask'}")
-    print("Type /help for commands")
-    print("=" * 72 + "\n")
+    print_banner(model, state)
 
     ctx = ChatContext(client=client, model=model, model_choice=model_choice, messages=messages, state=state)
 
     while True:
         try:
-            user_input = input("You: ").strip()
+            user_input = read_input("You: ")
             if not user_input:
                 continue
 
             file_path = detect_file_read_request(user_input)
             if file_path:
-                print(f"\n📄 Detected file read: {file_path}")
+                print_info(f"Detected file read: {file_path}")
                 output = read_file_content(file_path, state)
-                print(f"\n{output}\n")
+                print_tool_result(output)
                 messages.append(
                     {
                         "role": "user",
@@ -433,11 +451,11 @@ def chat_loop() -> None:
             _, ctx.model = run_agent_turn(ctx.client, ctx.model, messages, state)
 
         except KeyboardInterrupt:
-            print("\n")
+            print_plain()
             maybe_autosave(ctx)
-            print("Goodbye.")
+            print_info("Goodbye.")
             break
         except EOFError:
             maybe_autosave(ctx)
-            print("\nGoodbye.")
+            print_info("Goodbye.")
             break

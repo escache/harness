@@ -84,6 +84,7 @@ class AppConfig:
     workspace: str | None = None
     session_file: str = str(DEFAULT_SESSION_FILE)
     inject_project_md: bool = True
+    rich_ui: bool = True
 
     @classmethod
     def load(cls) -> AppConfig:
@@ -119,6 +120,7 @@ class SessionState:
     pinned_goal: str = ""
     agent_step: int = 0
     agent_max_steps: int = MAX_AGENT_STEPS
+    last_turn_tokens: int = 0
 
     @property
     def auto_confirm_tools(self) -> bool:

@@ -4,14 +4,15 @@ import json
 import random
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from openai import OpenAI
 
 from clawbot.config import (
     FALLBACK_MODEL,
-    FIX_MODEL,
     RETRY_ATTEMPTS,
+    READ_TOOLS,
     SITE_NAME,
     SessionState,
 )
@@ -19,7 +20,6 @@ from clawbot.context import status_line, sync_system_message, trim_context
 from clawbot.parser import PendingToolCall, parse_text_tool_calls
 from clawbot.tools import (
     TOOL_DEFINITIONS,
-    READ_TOOLS,
     WRITE_TOOLS,
     apply_unified_patch,
     edit_file_content,
@@ -33,27 +33,43 @@ from clawbot.tools import (
     tool_needs_write_confirm,
     write_file_content,
 )
+from clawbot.ui import (
+    TurnStats,
+    confirm,
+    confirm_auto,
+    print_assistant_label,
+    print_diff_preview,
+    print_error,
+    print_stream_chunk,
+    print_tool_header,
+    print_tool_result,
+    print_turn_stats,
+    print_warning,
+    render_assistant_message,
+    rich_enabled,
+    spinner,
+)
 
 
 def confirm_tool(name: str, prompt: str, state: SessionState, *, force: bool = False) -> bool:
     if force:
-        return input(f"{prompt} (y/N): ").strip().lower() == "y"
+        return confirm(prompt)
     if name in READ_TOOLS and state.auto_confirm_reads:
-        print(f"{prompt} [auto-confirmed]")
+        confirm_auto(prompt)
         return True
     if name in WRITE_TOOLS and state.auto_confirm_writes:
-        print(f"{prompt} [auto-confirmed]")
+        confirm_auto(prompt)
         return True
     if name in READ_TOOLS:
-        print(f"{prompt} [auto-confirmed]")
+        confirm_auto(prompt)
         return True
-    return input(f"{prompt} (y/N): ").strip().lower() == "y"
+    return confirm(prompt)
 
 
 def confirm_shell(command: str, state: SessionState) -> bool:
     if is_dangerous_command(command):
-        print(f"\n⚠️  Potentially destructive command detected:\n  {command}")
-        return input("Run anyway? (y/N): ").strip().lower() == "y"
+        print_warning(f"Potentially destructive command detected:\n  {command}")
+        return confirm("Run anyway?")
     return confirm_tool("run_shell", f"Execute `{command}`?", state)
 
 
@@ -64,7 +80,8 @@ def execute_tool(name: str, arguments: dict[str, Any], state: SessionState) -> s
             return "Error: empty command"
         if not confirm_shell(command, state):
             return "Tool execution skipped; continue with available context."
-        stdout, stderr, ok = run_system_command(command, state)
+        with spinner(f"Running `{command[:60]}`"):
+            stdout, stderr, ok = run_system_command(command, state)
         return format_command_output(stdout, stderr, "" if ok else "[command failed]")
 
     if name == "read_file":
@@ -104,12 +121,12 @@ def execute_tool(name: str, arguments: dict[str, Any], state: SessionState) -> s
         preview_result, diff = edit_file_content(
             path, old_string, new_string, state, replace_all=replace_all, apply=False
         )
-        if diff.startswith("Error") or preview_result.startswith("Error"):
+        if preview_result.startswith("Error"):
             return preview_result
-        if diff:
-            print(f"\n--- diff preview ---\n{diff}\n--- end diff ---")
+        if diff and diff != "(no changes)":
+            print_diff_preview(diff, title=f"edit {path}")
         if tool_needs_write_confirm(name, state):
-            if not input(f"Apply edit to `{path}`? (y/N): ").strip().lower() == "y":
+            if not confirm(f"Apply edit to `{path}`?"):
                 return "Edit cancelled by user."
         result, _ = edit_file_content(
             path, old_string, new_string, state, replace_all=replace_all, apply=True
@@ -119,11 +136,11 @@ def execute_tool(name: str, arguments: dict[str, Any], state: SessionState) -> s
     if name == "apply_patch":
         patch = str(arguments.get("patch", ""))
         if tool_needs_write_confirm(name, state):
-            preview = patch[:800] + ("..." if len(patch) > 800 else "")
-            print(f"\n--- patch preview ---\n{preview}\n--- end patch ---")
-            if not input("Apply patch? (y/N): ").strip().lower() == "y":
+            print_diff_preview(patch[:2000], title="patch preview")
+            if not confirm("Apply patch?"):
                 return "Patch cancelled by user."
-        result, detail = apply_unified_patch(patch, state)
+        with spinner("Applying patch"):
+            result, detail = apply_unified_patch(patch, state)
         if detail:
             return f"{result}\n{detail}"
         return result
@@ -151,9 +168,49 @@ def execute_tool(name: str, arguments: dict[str, Any], state: SessionState) -> s
         label = command or "(auto-detect)"
         if not confirm_tool(name, f"Run tests `{label}`?", state):
             return "Tool execution skipped; continue with available context."
-        return run_tests(command, state)
+        with spinner(f"Running tests {label}"):
+            return run_tests(command, state)
 
     return f"Error: unknown tool `{name}`"
+
+
+def can_run_parallel(calls: list[PendingToolCall], state: SessionState) -> bool:
+    if len(calls) < 2:
+        return False
+    if not all(call.name in READ_TOOLS for call in calls):
+        return False
+    return state.auto_confirm_reads
+
+
+def execute_tools_batch(calls: list[PendingToolCall], state: SessionState) -> list[tuple[PendingToolCall, str]]:
+    results: list[tuple[PendingToolCall, str]] = []
+
+    if can_run_parallel(calls, state):
+        print_warning(f"Running {len(calls)} read-only tools in parallel")
+        for call in calls:
+            print_tool_header(call.name, json.dumps(call.arguments))
+        with ThreadPoolExecutor(max_workers=min(4, len(calls))) as pool:
+            futures = {
+                pool.submit(execute_tool, call.name, call.arguments, state): call
+                for call in calls
+            }
+            for future in as_completed(futures):
+                call = futures[future]
+                try:
+                    results.append((call, future.result()))
+                except Exception as exc:
+                    results.append((call, f"Error: {exc}"))
+        order = {call.id: index for index, call in enumerate(calls)}
+        results.sort(key=lambda item: order.get(item[0].id, 0))
+        return results
+
+    for call in calls:
+        print_tool_header(call.name, json.dumps(call.arguments))
+        with spinner(f"{call.name}"):
+            result = execute_tool(call.name, call.arguments, state)
+        print_tool_result(result)
+        results.append((call, result))
+    return results
 
 
 def stream_chat_completion(
@@ -164,9 +221,11 @@ def stream_chat_completion(
     *,
     tools: list[dict[str, Any]] | None = None,
     label: str = SITE_NAME,
-) -> tuple[str, list[Any], str]:
+) -> tuple[str, list[Any], str, TurnStats]:
     active_model = model
-    print(f"{label}: ", end="", flush=True)
+    stats = TurnStats()
+    tokens_before = state.total_tokens
+
     for attempt in range(RETRY_ATTEMPTS):
         try:
             kwargs: dict[str, Any] = {
@@ -176,23 +235,34 @@ def stream_chat_completion(
                 "max_tokens": state.max_output_tokens,
                 "temperature": state.temperature,
             }
+            try:
+                kwargs["stream_options"] = {"include_usage": True}
+            except Exception:
+                pass
             if tools:
                 kwargs["tools"] = tools
                 kwargs["tool_choice"] = "auto"
             if state.use_json and not tools:
                 kwargs["response_format"] = {"type": "json_object"}
 
+            print_assistant_label(label)
             response = client.chat.completions.create(**kwargs)
+
             full_response = ""
             tool_calls: list[Any] = []
+
             for chunk in response:
                 if chunk.usage:
-                    state.total_tokens += chunk.usage.total_tokens or 0
+                    stats.prompt_tokens = chunk.usage.prompt_tokens or stats.prompt_tokens
+                    stats.completion_tokens = chunk.usage.completion_tokens or stats.completion_tokens
+                    delta_tokens = chunk.usage.total_tokens or 0
+                    state.total_tokens += delta_tokens
                 if not chunk.choices:
                     continue
                 delta = chunk.choices[0].delta
                 if delta.content:
-                    print(delta.content, end="", flush=True)
+                    if not rich_enabled():
+                        print_stream_chunk(delta.content)
                     full_response += delta.content
                 if delta.tool_calls:
                     for tool_delta in delta.tool_calls:
@@ -212,19 +282,32 @@ def stream_chat_completion(
                                 entry["function"]["name"] += tool_delta.function.name
                             if tool_delta.function.arguments:
                                 entry["function"]["arguments"] += tool_delta.function.arguments
-            print()
-            return full_response, tool_calls, active_model
+
+            if rich_enabled() and full_response.strip():
+                render_assistant_message(full_response)
+            elif full_response:
+                print()
+            else:
+                print()
+
+            stats.tokens_delta = state.total_tokens - tokens_before
+            state.last_turn_tokens = stats.tokens_delta
+            return full_response, tool_calls, active_model, stats
+
         except Exception as exc:
             error_text = str(exc)
             if ("404" in error_text or "unavailable" in error_text.lower()) and active_model != FALLBACK_MODEL:
-                print(f"\n[warn] Model `{active_model}` unavailable; retrying with {FALLBACK_MODEL}")
+                print_warning(f"Model `{active_model}` unavailable; retrying with {FALLBACK_MODEL}")
                 active_model = FALLBACK_MODEL
                 continue
             if attempt == RETRY_ATTEMPTS - 1:
-                print(f"\n[Error] {exc}")
-                return "", [], active_model
+                print_error(str(exc))
+                stats.tokens_delta = state.total_tokens - tokens_before
+                return "", [], active_model, stats
             time.sleep((2**attempt) + random.uniform(0, 1))
-    return "", [], active_model
+
+    stats.tokens_delta = state.total_tokens - tokens_before
+    return "", [], active_model, stats
 
 
 def append_assistant_message(
@@ -265,13 +348,16 @@ def run_agent_turn(
 ) -> tuple[str, str]:
     final_response = ""
     active_model = model
+    turn_stats = TurnStats()
 
     for step in range(state.agent_max_steps):
         state.agent_step = step + 1
-        print(status_line(state, active_model, step + 1))
+        from clawbot.ui import print_status_line
+
+        print_status_line(status_line(state, active_model, step + 1))
         sync_system_message(messages, state)
         step_label = label if step == 0 else f"{label} (step {step + 1})"
-        content, native_tool_calls, active_model = stream_chat_completion(
+        content, native_tool_calls, active_model, step_stats = stream_chat_completion(
             client,
             active_model,
             messages,
@@ -279,6 +365,9 @@ def run_agent_turn(
             tools=TOOL_DEFINITIONS,
             label=step_label,
         )
+        turn_stats.tokens_delta += step_stats.tokens_delta
+        turn_stats.prompt_tokens += step_stats.prompt_tokens
+        turn_stats.completion_tokens += step_stats.completion_tokens
         final_response = content
 
         if native_tool_calls:
@@ -299,19 +388,22 @@ def run_agent_turn(
             break
 
         if not state.agent_mode and not native_tool_calls:
-            print("\n[agent] Detected tool intent in text, but agent loop is off. Use /agent on.")
+            print_warning("Detected tool intent in text, but agent loop is off. Use /agent on.")
             break
 
-        for call in pending_calls:
-            print(f"\n🔧 Tool: {call.name}({json.dumps(call.arguments)})")
-            result = execute_tool(call.name, call.arguments, state)
-            print(f"📤 Result:\n{result}\n")
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+        if can_run_parallel(pending_calls, state):
+            for call, result in execute_tools_batch(pending_calls, state):
+                print_tool_result(result)
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+        else:
+            for call, result in execute_tools_batch(pending_calls, state):
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
 
         trim_context(messages)
         if step == state.agent_max_steps - 1:
-            print(f"\n[agent] Reached max steps ({state.agent_max_steps}).")
+            print_warning(f"Reached max steps ({state.agent_max_steps}).")
 
+    print_turn_stats(turn_stats, state)
     state.agent_step = 0
     return final_response, active_model
 
@@ -328,12 +420,13 @@ def get_ai_fix(model: str, client: OpenAI, command: str, output: str) -> str:
         },
     ]
     try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=temp_messages,
-            max_tokens=512,
-            temperature=0.1,
-        )
+        with spinner("Asking AI for a fix"):
+            response = client.chat.completions.create(
+                model=model,
+                messages=temp_messages,
+                max_tokens=512,
+                temperature=0.1,
+            )
         return (response.choices[0].message.content or "").strip()
     except Exception as exc:
         return json.dumps({"error": str(exc)})
