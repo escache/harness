@@ -1,5 +1,7 @@
 .env
 .venv/
+.python-lib/
+.install-mode
 __pycache__/
 *.pyc
 .clawbot8/
