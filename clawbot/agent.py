@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -12,15 +13,14 @@ from openai import OpenAI
 from clawbot.config import (
     FALLBACK_MODEL,
     RETRY_ATTEMPTS,
-    READ_TOOLS,
-    SITE_NAME,
     SessionState,
+    SITE_NAME,
+    WRITE_TOOLS,
 )
 from clawbot.context import status_line, sync_system_message, trim_context
 from clawbot.parser import PendingToolCall, parse_text_tool_calls
 from clawbot.tools import (
     TOOL_DEFINITIONS,
-    WRITE_TOOLS,
     apply_unified_patch,
     edit_file_content,
     format_command_output,
@@ -31,6 +31,8 @@ from clawbot.tools import (
     run_tests,
     search_files,
     tool_needs_write_confirm,
+    web_get_contents,
+    web_search,
     write_file_content,
 )
 from clawbot.ui import (
@@ -40,6 +42,7 @@ from clawbot.ui import (
     print_assistant_label,
     print_diff_preview,
     print_error,
+    print_status_line,
     print_stream_chunk,
     print_tool_header,
     print_tool_result,
@@ -54,16 +57,10 @@ from clawbot.ui import (
 def confirm_tool(name: str, prompt: str, state: SessionState, *, force: bool = False) -> bool:
     if force:
         return confirm(prompt)
-    if name in READ_TOOLS and state.auto_confirm_reads:
-        confirm_auto(prompt)
-        return True
-    if name in WRITE_TOOLS and state.auto_confirm_writes:
-        confirm_auto(prompt)
-        return True
-    if name in READ_TOOLS:
-        confirm_auto(prompt)
-        return True
-    return confirm(prompt)
+    if tool_needs_write_confirm(name, state):
+        return confirm(prompt)
+    confirm_auto(prompt)
+    return True
 
 
 def confirm_shell(command: str, state: SessionState) -> bool:
@@ -171,13 +168,33 @@ def execute_tool(name: str, arguments: dict[str, Any], state: SessionState) -> s
         with spinner(f"Running tests {label}"):
             return run_tests(command, state)
 
+    if name == "web_search":
+        query = str(arguments.get("query", "")).strip()
+        count = int(arguments.get("count") or 5)
+        if not query:
+            return "Error: empty query"
+        if not confirm_tool(name, f"Web search `{query[:60]}`?", state):
+            return "Tool execution skipped; continue with available context."
+        with spinner(f"Searching web for `{query[:60]}`"):
+            return web_search(query, count=count)
+
+    if name == "web_get_contents":
+        url = str(arguments.get("url", "")).strip()
+        limit = int(arguments.get("limit") or 8192)
+        if not url:
+            return "Error: empty URL"
+        if not confirm_tool(name, f"Fetch URL `{url[:60]}`?", state):
+            return "Tool execution skipped; continue with available context."
+        with spinner(f"Fetching `{url[:60]}`"):
+            return web_get_contents(url, limit=limit)
+
     return f"Error: unknown tool `{name}`"
 
 
 def can_run_parallel(calls: list[PendingToolCall], state: SessionState) -> bool:
     if len(calls) < 2:
         return False
-    if not all(call.name in READ_TOOLS for call in calls):
+    if not all(call.name in ("read_file", "list_dir", "search_files", "web_search", "web_get_contents") for call in calls):
         return False
     return state.auto_confirm_reads
 
@@ -213,6 +230,10 @@ def execute_tools_batch(calls: list[PendingToolCall], state: SessionState) -> li
     return results
 
 
+class StopRequested(Exception):
+    """Raised when the user interrupts the current agent turn."""
+
+
 def stream_chat_completion(
     client: OpenAI,
     model: str,
@@ -221,6 +242,7 @@ def stream_chat_completion(
     *,
     tools: list[dict[str, Any]] | None = None,
     label: str = SITE_NAME,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, list[Any], str, TurnStats]:
     active_model = model
     stats = TurnStats()
@@ -252,6 +274,8 @@ def stream_chat_completion(
             tool_calls: list[Any] = []
 
             for chunk in response:
+                if stop_event and stop_event.is_set():
+                    raise StopRequested
                 if chunk.usage:
                     stats.prompt_tokens = chunk.usage.prompt_tokens or stats.prompt_tokens
                     stats.completion_tokens = chunk.usage.completion_tokens or stats.completion_tokens
@@ -294,6 +318,11 @@ def stream_chat_completion(
             state.last_turn_tokens = stats.tokens_delta
             return full_response, tool_calls, active_model, stats
 
+        except StopRequested:
+            stats.tokens_delta = state.total_tokens - tokens_before
+            state.last_turn_tokens = stats.tokens_delta
+            print_warning("Turn interrupted by user.")
+            raise
         except Exception as exc:
             error_text = str(exc)
             if ("404" in error_text or "unavailable" in error_text.lower()) and active_model != FALLBACK_MODEL:
@@ -323,15 +352,21 @@ def append_assistant_message(
 
 def pending_from_native_calls(native_tool_calls: list[Any], step: int) -> list[PendingToolCall]:
     pending: list[PendingToolCall] = []
+    seen: set[tuple[str, str]] = set()
     for call in native_tool_calls:
+        name = call.get("function", {}).get("name", "")
         try:
-            args = json.loads(call["function"]["arguments"] or "{}")
+            args = json.loads(call["function"].get("arguments") or "{}")
         except json.JSONDecodeError:
             args = {}
+        key = (name, json.dumps(args, sort_keys=True))
+        if key in seen:
+            continue
+        seen.add(key)
         pending.append(
             PendingToolCall(
-                id=call.get("id") or f"call_{step}_{call['function']['name']}",
-                name=call["function"]["name"],
+                id=call.get("id") or f"call_{step}_{name}",
+                name=name,
                 arguments=args,
             )
         )
@@ -345,66 +380,75 @@ def run_agent_turn(
     state: SessionState,
     *,
     label: str = SITE_NAME,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, str]:
     final_response = ""
     active_model = model
     turn_stats = TurnStats()
 
-    for step in range(state.agent_max_steps):
-        state.agent_step = step + 1
-        from clawbot.ui import print_status_line
-
-        print_status_line(status_line(state, active_model, step + 1))
-        sync_system_message(messages, state)
-        step_label = label if step == 0 else f"{label} (step {step + 1})"
-        content, native_tool_calls, active_model, step_stats = stream_chat_completion(
-            client,
-            active_model,
-            messages,
-            state,
-            tools=TOOL_DEFINITIONS,
-            label=step_label,
-        )
-        turn_stats.tokens_delta += step_stats.tokens_delta
-        turn_stats.prompt_tokens += step_stats.prompt_tokens
-        turn_stats.completion_tokens += step_stats.completion_tokens
-        final_response = content
-
-        if native_tool_calls:
-            append_assistant_message(messages, content, native_tool_calls)
-            pending_calls = pending_from_native_calls(native_tool_calls, step)
-        else:
-            append_assistant_message(messages, content)
-            pending_calls = [
-                PendingToolCall(
-                    id=f"text_call_{step}_{index}",
-                    name=call.name,
-                    arguments=call.arguments,
+    try:
+        for step in range(state.agent_max_steps):
+            state.agent_step = step + 1
+            print_status_line(status_line(state, active_model, step + 1))
+            sync_system_message(messages, state)
+            step_label = label if step == 0 else f"{label} (step {step + 1})"
+            try:
+                content, native_tool_calls, active_model, step_stats = stream_chat_completion(
+                    client,
+                    active_model,
+                    messages,
+                    state,
+                    tools=TOOL_DEFINITIONS,
+                    label=step_label,
+                    stop_event=stop_event,
                 )
-                for index, call in enumerate(parse_text_tool_calls(content))
-            ]
+            except StopRequested:
+                print_warning("Turn interrupted by user.")
+                break
+            turn_stats.tokens_delta += step_stats.tokens_delta
+            turn_stats.prompt_tokens += step_stats.prompt_tokens
+            turn_stats.completion_tokens += step_stats.completion_tokens
+            final_response = content
 
-        if not pending_calls:
-            break
+            if stop_event and stop_event.is_set():
+                print_warning("Stopping turn.")
+                break
 
-        if not state.agent_mode and not native_tool_calls:
-            print_warning("Detected tool intent in text, but agent loop is off. Use /agent on.")
-            break
+            if native_tool_calls:
+                append_assistant_message(messages, content, native_tool_calls)
+                pending_calls = pending_from_native_calls(native_tool_calls, step)
+            else:
+                append_assistant_message(messages, content)
+                pending_calls = [
+                    PendingToolCall(
+                        id=f"text_call_{step}_{index}",
+                        name=call.name,
+                        arguments=call.arguments,
+                    )
+                    for index, call in enumerate(parse_text_tool_calls(content))
+                ]
 
-        if can_run_parallel(pending_calls, state):
-            for call, result in execute_tools_batch(pending_calls, state):
-                print_tool_result(result)
-                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
-        else:
-            for call, result in execute_tools_batch(pending_calls, state):
-                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            if not pending_calls:
+                break
 
-        trim_context(messages)
-        if step == state.agent_max_steps - 1:
-            print_warning(f"Reached max steps ({state.agent_max_steps}).")
+            if not state.agent_mode and not native_tool_calls:
+                print_warning("Detected tool intent in text, but agent loop is off. Use /agent on.")
+                break
 
-    print_turn_stats(turn_stats, state)
-    state.agent_step = 0
+            if can_run_parallel(pending_calls, state):
+                for call, result in execute_tools_batch(pending_calls, state):
+                    print_tool_result(result)
+                    messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            else:
+                for call, result in execute_tools_batch(pending_calls, state):
+                    messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+
+            trim_context(messages)
+            if step == state.agent_max_steps - 1:
+                print_warning(f"Reached max steps ({state.agent_max_steps}).")
+    finally:
+        print_turn_stats(turn_stats, state)
+        state.agent_step = 0
     return final_response, active_model
 
 

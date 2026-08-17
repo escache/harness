@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import difflib
+import json
 import re
 import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
+from urllib.parse import quote, urlparse
+from urllib.request import Request, urlopen
 
 from clawbot.config import (
     COMMAND_TIMEOUT,
@@ -135,6 +139,36 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "properties": {
                     "command": {"type": "string", "description": "Optional test command."},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for a query using DuckDuckGo HTML results.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "count": {"type": "integer", "description": "Max results (default 5)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_get_contents",
+            "description": "Fetch the text content of a public URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL to fetch."},
+                    "limit": {"type": "integer", "description": "Max characters to return (default 8192)."},
+                },
+                "required": ["url"],
             },
         },
     },
@@ -426,6 +460,66 @@ def run_tests(command: str, state: SessionState) -> str:
     stdout, stderr, ok = run_system_command(cmd, state)
     note = "" if ok else "[tests failed]"
     return format_command_output(stdout, stderr, note)
+
+
+def _http_get(url: str, timeout: int = 15) -> bytes:
+    req = Request(url, headers={"User-Agent": "Clawbot8/1.0"})
+    with urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def web_get_contents(url: str, limit: int = 8192) -> str:
+    """Fetch a public URL and return the text content, truncated."""
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return "Error: invalid URL"
+    try:
+        data = _http_get(url)
+        text = data.decode("utf-8", errors="replace")
+        if len(text) > limit:
+            text = text[:limit] + f"\n\n[truncated {len(text) - limit:,} characters]"
+        return text
+    except URLError as exc:
+        return f"Error fetching URL: {exc}"
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+def web_search(query: str, count: int = 5) -> str:
+    """Search the web with DuckDuckGo HTML and return a short result list."""
+    if not query.strip():
+        return "Error: empty query"
+    try:
+        url = f"https://html.duckduckgo.com/html/?q={quote(query)}"
+        data = _http_get(url, timeout=20)
+        html = data.decode("utf-8", errors="replace")
+
+        results: list[str] = []
+        # DuckDuckGo HTML: result titles and snippets
+        title_re = re.compile(
+            r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        snippet_re = re.compile(
+            r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>',
+            re.IGNORECASE | re.DOTALL,
+        )
+
+        titles = title_re.findall(html)
+        snippets = snippet_re.findall(html)
+
+        for i, (href, title) in enumerate(titles[:count]):
+            title_clean = re.sub(r"<[^>]+>", "", title).strip()
+            snippet = re.sub(r"<[^>]+>", "", snippets[i]).strip() if i < len(snippets) else ""
+            results.append(f"{i+1}. {title_clean}\n   {href}\n   {snippet}\n")
+
+        if not results:
+            return "(no web search results; the search endpoint may have changed or be unavailable)"
+        return "\n".join(results)
+    except URLError as exc:
+        return f"Error searching web: {exc}"
+    except Exception as exc:
+        return f"Error: {exc}"
 
 
 def tool_is_read_only(name: str) -> bool:

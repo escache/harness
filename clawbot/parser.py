@@ -33,6 +33,22 @@ TEXT_TOOL_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
             re.IGNORECASE | re.DOTALL,
         ),
     ),
+    (
+        "run_shell",
+        "command",
+        re.compile(
+            r"<run_shell>\s*(.*?)\s*</run_shell>",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    (
+        "read_file",
+        "path",
+        re.compile(
+            r"<read_file>\s*(.*?)\s*</read_file>",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
 ]
 
 RUN_PREFIX_PATTERN = re.compile(
@@ -41,12 +57,12 @@ RUN_PREFIX_PATTERN = re.compile(
 )
 
 SHELL_CODE_BLOCK_PATTERN = re.compile(
-    r"```(?:bash|sh|shell|zsh|console)?\s*\n(.*?)```",
+    r"```(?:bash|sh|shell|zsh|console)\s*\n(.*?)```",
     re.IGNORECASE | re.DOTALL,
 )
 
 JSON_TOOL_NAME_PATTERN = re.compile(
-    r'"name"\s*:\s*"(run_shell|read_file|write_file|edit_file|apply_patch|list_dir|search_files|run_tests)"',
+    r'"name"\s*:\s*"(run_shell|read_file|write_file|edit_file|apply_patch|list_dir|search_files|run_tests|web_search|web_get_contents)"',
     re.IGNORECASE,
 )
 
@@ -154,24 +170,48 @@ def parse_json_tool_call(blob: str) -> PendingToolCall | None:
         if args.get("command"):
             payload["command"] = str(args["command"])
         return PendingToolCall(id="", name=name, arguments=payload)
+    if name == "web_search" and "query" in args:
+        return PendingToolCall(id="", name=name, arguments={"query": str(args["query"])})
+    if name == "web_get_contents" and "url" in args:
+        payload = {"url": str(args["url"])}
+        if args.get("limit"):
+            payload["limit"] = int(args["limit"])
+        return PendingToolCall(id="", name=name, arguments=payload)
     return None
 
 
 def parse_text_tool_calls(text: str) -> list[PendingToolCall]:
+    """Extract deduplicated tool calls from assistant text output."""
     calls: list[PendingToolCall] = []
     seen: set[tuple[str, str]] = set()
+
     for tool_name, arg_key, pattern in TEXT_TOOL_PATTERNS:
         for match in pattern.finditer(text):
-            _append_call(calls, seen, tool_name, {arg_key: match.group(1).strip()})
+            value = match.group(1).strip()
+            if not value:
+                continue
+            _append_call(calls, seen, tool_name, {arg_key: value})
+
+    # RUN:/EXECUTE: prefixes
+    for match in RUN_PREFIX_PATTERN.finditer(text):
+        command = match.group(1).strip()
+        if command:
+            _append_call(calls, seen, "run_shell", {"command": command})
+
+    # Fenced shell code blocks
+    for match in SHELL_CODE_BLOCK_PATTERN.finditer(text):
+        command = match.group(1).strip()
+        if command:
+            _append_call(calls, seen, "run_shell", {"command": command})
+
+    # JSON tool-call blobs
     for blob in iter_json_objects(text):
         if not JSON_TOOL_NAME_PATTERN.search(blob):
             continue
         parsed = parse_json_tool_call(blob)
         if parsed:
             _append_call(calls, seen, parsed.name, parsed.arguments)
-    if "<tool_call>" in text.lower() or "run_shell" in text.lower():
-        for match in RUN_PREFIX_PATTERN.finditer(text):
-            _append_call(calls, seen, "run_shell", {"command": match.group(1).strip()})
+
     return calls
 
 

@@ -7,13 +7,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-SITE_URL = "https://github.com/accessor-io/access0r"
+SITE_URL = "https://github.com/escache/harness"
 SITE_NAME = "Clawbot8"
+__version__ = "2.0.0"
+
 CONFIG_DIR = Path.home() / ".config" / "clawbot8"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 DEFAULT_SESSION_FILE = Path.home() / ".clawbot8" / "sessions" / "default.json"
 HISTORY_FILE = Path.home() / ".clawbot8_history"
 
+API_BASE_URL_DEFAULT = "https://openrouter.ai/api/v1"
 MAX_OUTPUT_TOKENS = 24_000
 TEMPERATURE = 0.7
 MAX_CONTEXT_MESSAGES = 80
@@ -53,7 +56,8 @@ SYSTEM_PROMPTS = {
     "default": (
         "You are Clawbot8, a precise, professional, and highly capable AI assistant. "
         "Tools: run_shell, read_file, write_file, edit_file, apply_patch, list_dir, "
-        "search_files, run_tests. Use tools to inspect, search, modify, and verify the codebase. "
+        "search_files, run_tests, web_search, web_get_contents. "
+        "Use tools to inspect, search, modify, verify, and research. "
         "Do not pretend to run commands in plain text — call the tools instead."
     ),
     "security": (
@@ -66,15 +70,54 @@ SYSTEM_PROMPTS = {
     ),
 }
 
-READ_TOOLS = frozenset({"read_file", "list_dir", "search_files"})
+READ_TOOLS = frozenset({"read_file", "list_dir", "search_files", "web_search", "web_get_contents"})
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "apply_patch", "run_shell", "run_tests"})
+
+
+def load_env_file() -> dict[str, str]:
+    """Load key=value pairs from .env files in the repo / cwd."""
+    env_vars: dict[str, str] = {}
+    candidates = [
+        Path(__file__).resolve().parent.parent / ".env",
+        Path.cwd() / ".env",
+        Path.home() / ".config" / "clawbot8" / ".env",
+    ]
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        try:
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, _, value = line.partition("=")
+                env_vars[name.strip()] = value.strip().strip("\"'")
+        except OSError:
+            pass
+    return env_vars
+
+
+def _env_value(key: str, default: str = "") -> str:
+    """Return env var, then .env value, then default."""
+    env_file = load_env_file()
+    return os.environ.get(key, "") or env_file.get(key, default)
+
+
+def normalize_api_base_url(url: str) -> str:
+    """Ensure an OpenAI-compatible base URL ends with /v1."""
+    url = url.rstrip("/")
+    if url.endswith("/v1"):
+        return url
+    return f"{url}/v1"
 
 
 @dataclass
 class AppConfig:
     model: str = FREE_MODELS["1"]["id"]
     model_choice: str = "1"
+    api_base_url: str = API_BASE_URL_DEFAULT
     prompt: str = "default"
+    theme: str = "default"
     temperature: float = TEMPERATURE
     max_output_tokens: int = MAX_OUTPUT_TOKENS
     agent_mode: bool = True
@@ -87,16 +130,47 @@ class AppConfig:
     rich_ui: bool = True
 
     @classmethod
-    def load(cls) -> AppConfig:
-        if not CONFIG_FILE.is_file():
-            return cls()
-        try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            known = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
-            filtered = {k: v for k, v in data.items() if k in known}
-            return cls(**filtered)
-        except (json.JSONDecodeError, OSError, TypeError, ValueError):
-            return cls()
+    def load(cls) -> "AppConfig":
+        cfg = cls()
+        if CONFIG_FILE.is_file():
+            try:
+                data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+                known = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
+                for k, v in data.items():
+                    if k in known:
+                        setattr(cfg, k, v)
+            except (json.JSONDecodeError, OSError, TypeError, ValueError):
+                pass
+
+        # Environment / .env overlays (env wins, then .env).
+        env_file = load_env_file()
+
+        def overlay(key: str, attr: str, coerce=None) -> None:
+            value = os.environ.get(key, "") or env_file.get(key)
+            if value:
+                if coerce:
+                    try:
+                        value = coerce(value)
+                    except (ValueError, TypeError):
+                        return
+                setattr(cfg, attr, value)
+
+        overlay("CLAWBOT_API_BASE_URL", "api_base_url")
+        overlay("API_BASE_URL", "api_base_url")
+        overlay("CLAWBOT_MODEL", "model")
+        overlay("MODEL_ID", "model")
+        overlay("CLAWBOT_THEME", "theme")
+        overlay("CLAWBOT_PROMPT", "prompt")
+        overlay("CLAWBOT_TEMPERATURE", "temperature", float)
+        overlay("TEMPERATURE", "temperature", float)
+        overlay("CLAWBOT_MAX_OUTPUT_TOKENS", "max_output_tokens", int)
+        overlay("MAX_OUTPUT_TOKENS", "max_output_tokens", int)
+        overlay("CLAWBOT_WORKSPACE", "workspace")
+        overlay("WORKSPACE", "workspace")
+
+        # Normalize the base URL in case it came from env without /v1.
+        cfg.api_base_url = normalize_api_base_url(cfg.api_base_url)
+        return cfg
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -113,6 +187,8 @@ class SessionState:
     autosave: bool = True
     temperature: float = TEMPERATURE
     max_output_tokens: int = MAX_OUTPUT_TOKENS
+    api_base_url: str = API_BASE_URL_DEFAULT
+    theme: str = "default"
     cwd: Path = field(default_factory=Path.cwd)
     workspace: Path | None = None
     total_tokens: int = 0
@@ -121,6 +197,7 @@ class SessionState:
     agent_step: int = 0
     agent_max_steps: int = MAX_AGENT_STEPS
     last_turn_tokens: int = 0
+    system_extra: str = ""
 
     @property
     def auto_confirm_tools(self) -> bool:
@@ -133,19 +210,28 @@ class SessionState:
 
 
 def load_api_key() -> str:
-    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if key:
-        return key
-    for env_path in (Path(__file__).resolve().parent.parent / ".env", Path.cwd() / ".env"):
+    """Load API key from environment or .env, supporting common aliases."""
+    for key in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    for env_path in (
+        Path(__file__).resolve().parent.parent / ".env",
+        Path.cwd() / ".env",
+        Path.home() / ".config" / "clawbot8" / ".env",
+    ):
         if not env_path.is_file():
             continue
-        for line in env_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            name, value = line.split("=", 1)
-            if name.strip() == "OPENROUTER_API_KEY":
-                return value.strip().strip("\"'")
+        try:
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                name, value = line.split("=", 1)
+                if name.strip() in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+                    return value.strip().strip("\"'")
+        except OSError:
+            pass
     return ""
 
 
@@ -159,6 +245,8 @@ def session_state_from_config(cfg: AppConfig, workspace: Path | None) -> Session
         autosave=cfg.autosave,
         temperature=cfg.temperature,
         max_output_tokens=cfg.max_output_tokens,
+        api_base_url=normalize_api_base_url(cfg.api_base_url),
+        theme=cfg.theme,
         workspace=ws,
         cwd=ws or Path.cwd(),
         session_file=Path(cfg.session_file).expanduser(),
@@ -169,7 +257,9 @@ def persist_config_from_session(model: str, model_choice: str, state: SessionSta
     cfg = AppConfig.load()
     cfg.model = model
     cfg.model_choice = model_choice
+    cfg.api_base_url = state.api_base_url
     cfg.prompt = state.current_system
+    cfg.theme = state.theme
     cfg.temperature = state.temperature
     cfg.max_output_tokens = state.max_output_tokens
     cfg.agent_mode = state.agent_mode
