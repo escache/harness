@@ -6,17 +6,28 @@ VENV="$ROOT/.venv"
 LOCAL_LIB="$ROOT/.python-lib"
 MODE_FILE="$ROOT/.install-mode"
 
-run_python() {
+python_cmd() {
   if [ -x "$VENV/bin/python" ]; then
-    exec "$VENV/bin/python" "$ROOT/clawbot8.py" "$@"
+    echo "$VENV/bin/python"
+  else
+    echo "python3"
   fi
+}
+
+python_env() {
   if [ -d "$LOCAL_LIB" ] && [ -f "$MODE_FILE" ] && [ "$(cat "$MODE_FILE")" = "local-lib" ]; then
-    exec env PYTHONPATH="$LOCAL_LIB${PYTHONPATH:+:$PYTHONPATH}" python3 "$ROOT/clawbot8.py" "$@"
+    echo "PYTHONPATH=$LOCAL_LIB${PYTHONPATH:+:$PYTHONPATH}"
   fi
-  if python3 -c "import openai" 2>/dev/null; then
-    exec python3 "$ROOT/clawbot8.py" "$@"
+}
+
+run_python() {
+  local py
+  py="$(python_cmd)"
+  if [ -n "$(python_env)" ]; then
+    env PYTHONPATH="$LOCAL_LIB${PYTHONPATH:+:$PYTHONPATH}" "$py" "$ROOT/clawbot8.py" "$@"
+  else
+    "$py" "$ROOT/clawbot8.py" "$@"
   fi
-  return 1
 }
 
 if ! run_python --help >/dev/null 2>&1; then
@@ -29,10 +40,11 @@ if ! run_python --help >/dev/null 2>&1; then
   exit 1
 fi
 
-if [ -z "${OPENROUTER_API_KEY:-}" ] && [ ! -f "$ROOT/.env" ]; then
-  echo "Warning: no API key found."
-  echo "Create $ROOT/.env with:"
-  echo "  OPENROUTER_API_KEY=sk-or-v1-..."
+# API key is optional for local/private OpenAI-compatible endpoints.
+if [ -z "${OPENROUTER_API_KEY:-}${OPENAI_API_KEY:-}${ANTHROPIC_API_KEY:-}" ] && [ ! -f "$ROOT/.env" ]; then
+  echo "Note: no API key found in environment or $ROOT/.env."
+  echo "  - Required for OpenRouter / OpenAI / Anthropic."
+  echo "  - Optional for local endpoints: use --api-base http://host:port"
   echo
 fi
 

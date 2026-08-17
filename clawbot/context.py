@@ -37,6 +37,8 @@ def build_system_message(state: SessionState, *, inject_project: bool = True) ->
     if state.pinned_goal:
         parts.append(f"user_goal={state.pinned_goal}")
     message = f"{base}\n\nCurrent environment: {', '.join(parts)}."
+    if state.system_extra:
+        message += f"\n\nAdditional system instruction:\n{state.system_extra}"
     if inject_project:
         message += load_project_context(state.workspace, state.cwd)
     return message
